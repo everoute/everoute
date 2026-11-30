@@ -21,7 +21,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"os"
 	"os/exec"
 	"regexp"
 	"sort"
@@ -36,11 +35,8 @@ import (
 	"golang.org/x/sys/unix"
 	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/klog/v2"
-	ctrl "sigs.k8s.io/controller-runtime"
 
 	"github.com/everoute/everoute/pkg/apis/security/v1alpha1"
-	"github.com/everoute/everoute/pkg/metrics"
 	"github.com/everoute/everoute/pkg/types"
 )
 
@@ -275,56 +271,13 @@ var (
 	}
 )
 
-func TestMain(m *testing.M) {
-	setupEverouteDp()
-	setupOverlayDp()
-	exitCode := m.Run()
-	teardownEverouteDp()
-	teardownOverlayDp()
-	os.Exit(exitCode)
-}
-
-func setupEverouteDp() {
-	if err := ExcuteCommand(SetupBridgeChain, "ovsbr0"); err != nil {
-		log.Fatalf("Failed to setup bridgechain, error: %v", err)
-	}
-
-	ctrl.SetLogger(klog.Background())
-	datapathManager = NewDatapathManager(&datapathConfig, endpointIPChan, metrics.NewAgentMetric())
-	datapathManager.InitializeDatapath(ctx)
-}
-
-func setupOverlayDp() {
-	if err := ExcuteCommand(SetupBridgeChain, cniBrName); err != nil {
-		log.Fatalf("Failed to setup bridgechain, error: %v", err)
-	}
-	if err := ExcuteCommand(SetupCNIBridgeChain, cniBrName); err != nil {
-		log.Fatalf("Failed to setup cni bridgechain, error: %v", err)
-	}
-	if err := ExcuteCommand(SetupTunnelBridgeChain, cniBrName); err != nil {
-		log.Fatalf("Failed to setup tunnel bridgechain, error: %v", err)
-	}
-
-	var err error
-	cniDpMgr, err = InitCNIDpMgrUT(ctx, cniBrName, false, true, false)
-	if err != nil || cniDpMgr == nil {
-		log.Fatalf("Failed to init cni dp mgr, err: %v", err)
-	}
-}
-
-func teardownEverouteDp() {
-	_ = ExcuteCommand(CleanBridgeChain, "ovsbr0")
-}
-
-func teardownOverlayDp() {
-	_ = ExcuteCommand(CleanBridgeChain, cniBrName)
-}
-
 func TestOverlayDp(t *testing.T) {
+	requireOVS(t)
 	testLocalEndpointOverlay(t)
 }
 
 func TestEverouteDp(t *testing.T) {
+	requireOVS(t)
 	var err error
 	if defaultFlowList, err = dumpAllFlows(); err != nil {
 		log.Fatalf("Failed to dump default flow while test env setup")
@@ -1090,6 +1043,7 @@ func TestAssignRoundInfos(t *testing.T) {
 }
 
 func TestGetDatapathCurrentRoundInfos(t *testing.T) {
+	requireOVS(t)
 	RegisterTestingT(t)
 
 	t.Run("return unknown previous datapath version when round exists without version", func(t *testing.T) {
@@ -1492,6 +1446,7 @@ func testUplinkBridgeMarkFlows(t *testing.T) {
 }
 
 func TestPolicyBridgeFlows(t *testing.T) {
+	requireOVS(t)
 	t.Run("test policy bridge general flows", func(t *testing.T) {
 		RegisterTestingT(t)
 		flows, err := dumpAllFlows("ovsbr0-policy")
@@ -1565,6 +1520,7 @@ func TestPolicyBridgeFlows(t *testing.T) {
 }
 
 func TestTREp(t *testing.T) {
+	requireOVS(t)
 	nicFlows := []string{
 		fmt.Sprintf("table=0, priority=600,in_port=%d actions=goto_table:120", TRNicInPortNO),
 		fmt.Sprintf("table=0, priority=600,in_port=%d actions=goto_table:130", TRNicOutPortNO),

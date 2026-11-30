@@ -136,6 +136,7 @@ func delUplinkBridge() error {
 }
 
 func TestBridgeInitCNI(t *testing.T) {
+	requireOVS(t)
 	t.Cleanup(func() {
 		delUplinkBridge()
 	})
