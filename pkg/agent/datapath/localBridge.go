@@ -50,6 +50,10 @@ const (
 	FACK_MAC                       = "ee:ee:ee:ee:ee:ee"
 	P_NONE                         = 0xffff
 
+	localSourceMark uint32 = PacketSourceLocalBridge << PacketSourcePKTMARKBitStart
+	localSourceMask uint32 = ((1 << PacketSourcePKTMARKBitSize) - 1) << PacketSourcePKTMARKBitStart
+	localInPortMask uint32 = ((1 << InportPKTMARKBitSize) - 1) << InportPKTMARKBitStart
+
 	InternalSvcPktMark uint32 = 1 << cniconst.InternalSvcPktMarkBit
 )
 
@@ -780,16 +784,38 @@ func (l *LocalBridge) initVlanFilterTable(sw *ofctrl.OFSwitch) error {
 }
 
 func (l *LocalBridge) initL2ForwardingTable(sw *ofctrl.OFSwitch) error {
-	// l2 forwarding table
-	localToLocalBUMDefaultFlow, _ := l.localEndpointL2ForwardingTable.NewFlow(ofctrl.FlowMatch{
-		Priority: DEFAULT_FLOW_MISS_PRIORITY,
-	})
-	outputPort, _ := sw.OutputPort(openflow13.P_NORMAL)
-	if err := localToLocalBUMDefaultFlow.Next(outputPort); err != nil {
-		return fmt.Errorf("failed to install local to local bum default flow, error: %v", err)
+	// All access ports share this rule. Per-trunk rules take precedence to preserve VLAN tags.
+	if _, err := l.installMarkedBUMFlow(ofctrl.FlowMatch{
+		Priority:    MID_MATCH_FLOW_PRIORITY,
+		PktMark:     localSourceMark,
+		PktMarkMask: lo.ToPtr(localSourceMask),
+	}, true); err != nil {
+		return fmt.Errorf("install shared access BUM flow: %w", err)
 	}
 
-	return nil
+	defaultFlow, err := l.localEndpointL2ForwardingTable.NewFlow(ofctrl.FlowMatch{
+		Priority: DEFAULT_FLOW_MISS_PRIORITY,
+	})
+	if err != nil {
+		return err
+	}
+	return defaultFlow.Next(sw.NormalLookup())
+}
+
+func (l *LocalBridge) installMarkedBUMFlow(match ofctrl.FlowMatch, stripVLAN bool) (*ofctrl.Flow, error) {
+	flow, err := l.localEndpointL2ForwardingTable.NewFlow(match)
+	if err != nil {
+		return nil, err
+	}
+	if stripVLAN {
+		if err := flow.LoadField("nxm_of_vlan_tci", 0, openflow13.NewNXRange(0, 12)); err != nil {
+			return nil, err
+		}
+	}
+	if err := flow.MoveField(InportPKTMARKBitSize, InportPKTMARKBitStart, 0, "nxm_nx_pkt_mark", "nxm_of_in_port", false); err != nil {
+		return nil, err
+	}
+	return flow, flow.Next(l.OfSwitch.NormalLookup())
 }
 
 func (l *LocalBridge) initFromLocalL2LearningTable() error {
@@ -931,12 +957,9 @@ func (l *LocalBridge) BridgeReset() {
 }
 
 func (l *LocalBridge) AddLocalEndpoint(endpoint *Endpoint) error {
-	// trunk port
 	if endpoint.Trunk != "" {
 		return l.addTrunkPortEndpoint(endpoint)
 	}
-
-	// access port
 	return l.addAccessPortEndpoint(endpoint)
 }
 
@@ -952,15 +975,17 @@ func (l *LocalBridge) RemoveLocalEndpoint(endpoint *Endpoint) error {
 		delete(l.fromLocalEndpointFlow, endpoint.PortNo)
 	}
 
-	// remote table 1 local to local bum redirect flow
-	log.Infof("remove from local to local flow: %v", l.localToLocalBUMFlow[endpoint.PortNo])
-	if err := l.localToLocalBUMFlow[endpoint.PortNo].Delete(); err != nil {
-		return err
+	// Only trunk endpoints have a dedicated Table 5 flow.
+	if localToLocalBUMFlow, ok := l.localToLocalBUMFlow[endpoint.PortNo]; ok {
+		log.Infof("remove trunk port from local to local flow: %v", localToLocalBUMFlow)
+		if err := localToLocalBUMFlow.Delete(); err != nil {
+			return err
+		}
+		delete(l.localToLocalBUMFlow, endpoint.PortNo)
 	}
-	delete(l.localToLocalBUMFlow, endpoint.PortNo)
 
 	if fromLocalVlanFilterFlow, ok := l.fromLocalVlanFilterFlow[endpoint.PortNo]; ok {
-		log.Infof("remove from local vlan trunk filter flow: %v", l.localToLocalBUMFlow[endpoint.PortNo])
+		log.Infof("remove from local vlan trunk filter flow: %v", fromLocalVlanFilterFlow)
 		for i := 0; i < len(fromLocalVlanFilterFlow); i++ {
 			if err := l.fromLocalVlanFilterFlow[endpoint.PortNo][i].Delete(); err != nil {
 				return err
@@ -1017,30 +1042,6 @@ func (l *LocalBridge) addAccessPortEndpoint(endpoint *Endpoint) error {
 	}
 	log.Infof("add from local endpoint flow: %v", vlanInputTableFromLocalFlow)
 	l.fromLocalEndpointFlow[endpoint.PortNo] = []*ofctrl.Flow{vlanInputTableFromLocalFlow}
-
-	pVlanID := &endpoint.VlanID
-	if endpoint.VlanID == 0 {
-		pVlanID = nil
-	}
-	// Table 5, from local to local bum redirect flow
-	endpointMac, _ := net.ParseMAC(endpoint.MacAddrStr)
-	localToLocalBUMFlow, _ := l.localEndpointL2ForwardingTable.NewFlow(ofctrl.FlowMatch{
-		Priority:   MID_MATCH_FLOW_PRIORITY,
-		MacSa:      &endpointMac,
-		VlanId:     pVlanID,
-		VlanIdMask: &vlanIDAndFlagMask,
-	})
-	if err := localToLocalBUMFlow.LoadField("nxm_of_vlan_tci", 0, openflow13.NewNXRange(0, 12)); err != nil {
-		return err
-	}
-	if err := localToLocalBUMFlow.LoadField("nxm_of_in_port", uint64(endpoint.PortNo), openflow13.NewNXRange(0, 15)); err != nil {
-		return err
-	}
-	if err := localToLocalBUMFlow.Next(l.OfSwitch.NormalLookup()); err != nil {
-		return err
-	}
-	log.Infof("add local to local flow: %v", localToLocalBUMFlow)
-	l.localToLocalBUMFlow[endpoint.PortNo] = localToLocalBUMFlow
 
 	return nil
 }
@@ -1128,21 +1129,6 @@ func (l *LocalBridge) addTrunkPortEndpoint(endpoint *Endpoint) error {
 		l.fromLocalEndpointFlow[endpoint.PortNo] = append(l.fromLocalEndpointFlow[endpoint.PortNo], vlanInputTableFromLocalFlow)
 	}
 
-	// Table 5, from local to local
-	endpointMac, _ := net.ParseMAC(endpoint.MacAddrStr)
-	localToLocalBUMFlow, _ := l.localEndpointL2ForwardingTable.NewFlow(ofctrl.FlowMatch{
-		Priority: MID_MATCH_FLOW_PRIORITY,
-		MacSa:    &endpointMac,
-	})
-	if err := localToLocalBUMFlow.LoadField("nxm_of_in_port", uint64(endpoint.PortNo), openflow13.NewNXRange(0, 15)); err != nil {
-		return err
-	}
-	if err := localToLocalBUMFlow.Next(l.OfSwitch.NormalLookup()); err != nil {
-		return err
-	}
-	log.Infof("add local to local flow: %v", localToLocalBUMFlow)
-	l.localToLocalBUMFlow[endpoint.PortNo] = localToLocalBUMFlow
-
 	// Table 1 : vlan filter flow
 	// vlan trunk port vlan id filter flow, ignore default vlan && vlan 0, it use access processing logic
 	for vlanID, vlanMask := range getVlanTrunkMask(trunks) {
@@ -1169,6 +1155,18 @@ func (l *LocalBridge) addTrunkPortEndpoint(endpoint *Endpoint) error {
 		l.fromLocalVlanFilterFlow[endpoint.PortNo] = append(l.fromLocalVlanFilterFlow[endpoint.PortNo], fromLocalVlanFilterFlow)
 		log.Infof("add trunk port vlan filter flow: %v", fromLocalVlanFilterFlow)
 	}
+
+	// Table 5, from local to local BUM for trunk ports.
+	localToLocalBUMFlow, err := l.installMarkedBUMFlow(ofctrl.FlowMatch{
+		Priority: MID_MATCH_FLOW_PRIORITY + 1,
+		// match local bridge and turnk port
+		PktMark:     localSourceMark | (endpoint.PortNo & localInPortMask),
+		PktMarkMask: lo.ToPtr(localSourceMask | localInPortMask),
+	}, false)
+	if err != nil {
+		return fmt.Errorf("install trunk BUM flow for port %d: %w", endpoint.PortNo, err)
+	}
+	l.localToLocalBUMFlow[endpoint.PortNo] = localToLocalBUMFlow
 
 	return nil
 }
