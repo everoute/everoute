@@ -172,15 +172,15 @@ var (
 	rule2WorkModeFlow              = `table=20, priority=0,udp,nw_src=10.100.100.0/24 actions=load:0x->NXM_NX_XXREG0[60..87],load:0x->NXM_NX_XXREG0[0..3],load:0x->NXM_NX_XXREG0[127],load:0x20->NXM_NX_REG4[0..15],goto_table:70`
 	globalDefaultAllowWorkModeFlow = `table=55, priority=40,ip actions=load:0x->NXM_NX_XXREG0[60..87],load:0x->NXM_NX_XXREG0[0..3],goto_table:70`
 	ep1VlanInputFlow               = "table=0, priority=200,in_port=11 actions=push_vlan:0x8100,set_field:4097->vlan_vid,load:0x2->NXM_NX_PKT_MARK[17..18],load:0xb->NXM_NX_PKT_MARK[0..15],resubmit(,10),resubmit(,15)"
-	ep1LocalToLocalFlow            = "table=5, priority=200,dl_vlan=1,dl_src=00:00:aa:aa:aa:aa actions=load:0xb->NXM_OF_IN_PORT[],load:0->NXM_OF_VLAN_TCI[0..12],NORMAL"
+	localAccessBUMFlow             = "table=5, priority=200,pkt_mark=0x40000/0x60000 actions=move:NXM_NX_PKT_MARK[0..15]->NXM_OF_IN_PORT[],load:0->NXM_OF_VLAN_TCI[0..12],NORMAL"
 	ep2VlanInputFlow               = "table=0, priority=200,in_port=22,vlan_tci=0x1000/0x1000 actions=load:0x1->NXM_NX_REG3[0..1],load:0x2->NXM_NX_PKT_MARK[17..18],load:0x16->NXM_NX_PKT_MARK[0..15],resubmit(,1)"
 	ep2VlanInputFlow1              = "table=0, priority=197,in_port=22 actions=load:0x2->NXM_NX_PKT_MARK[17..18],load:0x16->NXM_NX_PKT_MARK[0..15],resubmit(,10),resubmit(,15)"
 	ep2VlanFilterFlow1             = "table=1, priority=200,in_port=22,dl_vlan=1 actions=resubmit(,10),resubmit(,15)"
 	ep2VlanFilterFlow2             = "table=1, priority=200,in_port=22,vlan_tci=0x1002/0x1ffe actions=resubmit(,10),resubmit(,15)"
 	vlanFilterDefaultFlow          = "table=1, priority=10 actions=drop"
-	ep2LocalToLocalFlow            = "table=5, priority=200,dl_src=00:00:aa:aa:aa:bb actions=load:0x16->NXM_OF_IN_PORT[],NORMAL"
+	ep2TrunkBUMFlow                = "table=5, priority=201,pkt_mark=0x40016/0x6ffff actions=move:NXM_NX_PKT_MARK[0..15]->NXM_OF_IN_PORT[],NORMAL"
 	newep2VlanInputFlow            = "table=0, priority=200,in_port=22 actions=push_vlan:0x8100,set_field:4097->vlan_vid,load:0x2->NXM_NX_PKT_MARK[17..18],load:0x16->NXM_NX_PKT_MARK[0..15],resubmit(,10),resubmit(,15)"
-	newep2LocalToLocalFlow         = "table=5, priority=200,dl_vlan=1,dl_src=00:00:aa:aa:aa:bb actions=load:0x16->NXM_OF_IN_PORT[],load:0->NXM_OF_VLAN_TCI[0..12],NORMAL"
+	ep3TrunkBUMFlow                = "table=5, priority=201,pkt_mark=0x40021/0x6ffff actions=move:NXM_NX_PKT_MARK[0..15]->NXM_OF_IN_PORT[],NORMAL"
 	fromLocalLearningFlow          = "table=10, priority=100 actions=learn(table=5,idle_timeout=300,hard_timeout=300,priority=203,NXM_OF_VLAN_TCI[0..11],NXM_OF_ETH_DST[]=NXM_OF_ETH_SRC[],load:0->NXM_OF_VLAN_TCI[0..12],output:NXM_OF_IN_PORT[])"
 	fromLocalTrunkPortLearningFlow = "table=10, priority=103,reg3=0x1/0x3 actions=learn(table=5,idle_timeout=300,hard_timeout=300,priority=203,NXM_OF_VLAN_TCI[0..11],NXM_OF_ETH_DST[]=NXM_OF_ETH_SRC[],output:NXM_OF_IN_PORT[])"
 	ep3VlanInputFlow1              = "table=0, priority=200,in_port=33 actions=load:0x1->NXM_NX_REG3[0..1],load:0x2->NXM_NX_PKT_MARK[17..18],load:0x21->NXM_NX_PKT_MARK[0..15],resubmit(,1)"
@@ -337,7 +337,7 @@ func TestEverouteDp(t *testing.T) {
 
 	t.Run("validate local endpoint learning flow", func(t *testing.T) {
 		Eventually(func() error {
-			return flowValidator([]string{fromLocalLearningFlow, fromLocalTrunkPortLearningFlow, vlanFilterDefaultFlow})
+			return flowValidator([]string{fromLocalLearningFlow, fromLocalTrunkPortLearningFlow, vlanFilterDefaultFlow, localAccessBUMFlow})
 		}, timeout, interval).Should(Succeed())
 	})
 
@@ -390,7 +390,7 @@ func testLocalEndpoint(t *testing.T) {
 	}
 	t.Run("validate local endpoint forwarding flow add", func(t *testing.T) {
 		Eventually(func() error {
-			return flowValidator([]string{ep2LocalToLocalFlow, ep2VlanInputFlow, ep2VlanInputFlow1, ep2VlanFilterFlow1, ep2VlanFilterFlow2})
+			return flowValidator([]string{localAccessBUMFlow, ep2TrunkBUMFlow, ep2VlanInputFlow, ep2VlanInputFlow1, ep2VlanFilterFlow1, ep2VlanFilterFlow2})
 		}, timeout, interval).Should(Succeed())
 	})
 
@@ -399,7 +399,14 @@ func testLocalEndpoint(t *testing.T) {
 	}
 	t.Run("validate local endpoint forwarding flow update", func(t *testing.T) {
 		Eventually(func() error {
-			return flowValidator([]string{newep2LocalToLocalFlow, newep2VlanInputFlow})
+			flows, err := dumpAllFlows(ep2.BridgeName)
+			if err != nil {
+				return err
+			}
+			if lo.Contains(flows, ep2TrunkBUMFlow) {
+				return fmt.Errorf("stale trunk rule after changing port %d to access", ep2.PortNo)
+			}
+			return flowValidator([]string{localAccessBUMFlow, newep2VlanInputFlow})
 		}, timeout, interval).Should(Succeed())
 	})
 
@@ -415,7 +422,7 @@ func testLocalEndpoint(t *testing.T) {
 	}
 	t.Run("validate local endpoint forwarding flow add", func(t *testing.T) {
 		Eventually(func() error {
-			return flowValidator([]string{ep3VlanInputFlow1, ep3VlanFilterFlow1, ep3VlanFilterFlow2})
+			return flowValidator([]string{localAccessBUMFlow, ep3TrunkBUMFlow, ep3VlanInputFlow1, ep3VlanFilterFlow1, ep3VlanFilterFlow2})
 		}, timeout, interval).Should(Succeed())
 	})
 }
@@ -938,7 +945,7 @@ func testFlowReplay(t *testing.T) {
 
 	t.Run("validate local endpoint flow replay", func(t *testing.T) {
 		Eventually(func() error {
-			return flowValidator([]string{ep1LocalToLocalFlow, ep1VlanInputFlow})
+			return flowValidator([]string{localAccessBUMFlow, ep3TrunkBUMFlow, ep1VlanInputFlow})
 		}, timeout, interval).Should(Succeed())
 	})
 
